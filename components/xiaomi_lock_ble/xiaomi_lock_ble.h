@@ -23,6 +23,8 @@
  *   4. 计数器（nonce 组成 + 防重放）存 NVS：写 0x1001 之前先 save 预占，
  *      连接/登录失败不消耗；真机证实设备不要求严格 +1，跳号无害。
  *   5. 状态机由 loop() 驱动 + deadline 超时，绝不在 GATT 回调里阻塞或做耗时计算。
+ *      连接尚未建立就断开（门锁 BLE 睡眠窗口，status=133）时自动重试一次；
+ *      重试不消耗 CTR、不发布中间失败，只有最终结果才写结果传感器。
  *
  * ⚠ 合规：仅用于本人所有、已完成米家账号绑定的门锁。
  */
@@ -58,6 +60,12 @@ static constexpr uint32_t DEFAULT_STEP_TIMEOUT_MS = 12000;
 static constexpr uint32_t DEFAULT_AUTH_TIMEOUT_MS = 20000;
 static constexpr uint32_t DEFAULT_SETTLE_MS = 150;  // 发新包前留给设备的处理时间
 static constexpr size_t CHANNEL_CHUNK = 18;          // 0x0016 单片 payload 上限
+// 门锁 BLE 可连接窗口间歇：首次 connect 常撞上睡眠窗口，20s 后 status=133；
+// 紧接着重试基本都能命中下一个窗口。重试次数由 YAML 的 connect_retries 配置，
+// 这里只给 codegen 未提供时的默认值（实测首败次成，默认 1 即可）。
+static constexpr uint8_t DEFAULT_CONNECT_RETRIES = 1;
+static constexpr uint32_t CONNECT_RETRY_DELAY_MS = 6000;
+static constexpr uint32_t DEFAULT_STATE_WAIT_MS = 5000;  // 等 0x1002 状态帧的默认窗口
 
 // 0x0016 ACK status（OooOO0O.java / fz0.java，真机校准）
 enum ChannelStatus : uint8_t {
@@ -110,6 +118,8 @@ class XiaomiLockBle final : public Component,
   void set_step_timeout_ms(uint32_t ms) { this->step_timeout_ms_ = ms; }
   void set_auth_timeout_ms(uint32_t ms) { this->auth_timeout_ms_ = ms; }
   void set_settle_ms(uint32_t ms) { this->settle_ms_ = ms; }
+  void set_connect_retries(uint8_t n) { this->connect_retries_max_ = n; }
+  void set_state_wait_ms(uint32_t ms) { this->state_wait_ms_ = ms; }
   void set_ctr_lo(uint16_t lo) { this->ctr_override_lo_ = lo; this->has_ctr_override_ = true; }
   void set_ctr_hi(uint16_t hi) { this->ctr_override_hi_ = hi; }
   void set_result_text_sensor(text_sensor::TextSensor *ts) { this->result_text_sensor_ = ts; }
@@ -123,11 +133,13 @@ class XiaomiLockBle final : public Component,
 
  protected:
   // ---- 连接 / 断开 ----
-  void request_connect_();
+  void request_connect_(bool reset_retry = true);
+  // 安排一次连接重试；返回 false 表示重试次数已用尽或已有重试在等待中。
+  bool schedule_connect_retry_(const char *reason);
   void on_search_complete_();
   void on_disconnected_();
   void fail_(const char *reason);
-  void finish_ok_();
+  void finish_ok_(const char *evidence = nullptr);  // evidence=结果来源标注（如状态帧确认）
   // 把每轮结果发布到可选 text_sensor（成功/失败+原因+阶段+ctr+运行时长）。
   // HA recorder 会自动记录每次状态变化，dashboard 日志关掉后仍可查历史。
   void publish_result_(bool ok, const char *reason);
@@ -146,7 +158,9 @@ class XiaomiLockBle final : public Component,
   void on_cmd_notify_(const uint8_t *data, size_t len);
 
   // ---- 0x1002 / 0x1003 状态 / 日志 ----
-  void on_state_notify_(const uint8_t *data, size_t len, const char *which);
+  // is_state=true 表示 0x1002（开锁操作结果，可作成功判据）；
+  // false 表示 0x1003（锁事件日志，仅记录、不作判据）。
+  void on_state_notify_(const uint8_t *data, size_t len, bool is_state);
 
   // ---- 计数器 NVS ----
   void load_counter_();
@@ -164,6 +178,8 @@ class XiaomiLockBle final : public Component,
   uint32_t step_timeout_ms_{DEFAULT_STEP_TIMEOUT_MS};
   uint32_t auth_timeout_ms_{DEFAULT_AUTH_TIMEOUT_MS};
   uint32_t settle_ms_{DEFAULT_SETTLE_MS};
+  uint8_t connect_retries_max_{DEFAULT_CONNECT_RETRIES};  // YAML connect_retries
+  uint32_t state_wait_ms_{DEFAULT_STATE_WAIT_MS};         // YAML state_wait_ms
 
   // 特征值 handle
   uint16_t h_version_{0};
@@ -176,6 +192,8 @@ class XiaomiLockBle final : public Component,
   // 连接 / 状态机
   AuthPhase phase_{AuthPhase::IDLE};
   uint32_t phase_deadline_{0};
+  uint8_t connect_retries_left_{DEFAULT_CONNECT_RETRIES};
+  uint32_t connect_retry_at_ms_{0};  // 非 0 表示正在等待自动重连
   bool services_ready_{false};
   bool pending_unlock_{false};  // control() 已请求，等连接完成后继续
   lock::LockState target_state_{lock::LOCK_STATE_NONE};
@@ -214,7 +232,8 @@ class XiaomiLockBle final : public Component,
   bool result_received_{false};
   uint8_t result_code_{0};
   uint8_t last_state_plain_{0};
-  bool state_frame_seen_{false};
+  bool state_frame_seen_{false};      // 0x1002 开锁结果帧已解密收到（真实执行确认）
+  bool state_ok_{false};              // 0x1002 明文 0x00 = 设备确认命令已执行
   uint32_t attempt_started_ms_{0};   // 本轮 control() 起点，用于结果里的耗时
   text_sensor::TextSensor *result_text_sensor_{nullptr};
 

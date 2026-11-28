@@ -76,6 +76,8 @@ void XiaomiLockBle::dump_config() {
   ESP_LOGCONFIG(TAG, "  LTMK: %s", this->ltmk_valid_ ? "已配置(32B, 未打印)" : "未配置/无效");
   ESP_LOGCONFIG(TAG, "  计数器(NVS): %u/%u  按钮命令: %u",
                 (unsigned) this->ctr_lo_, (unsigned) this->ctr_hi_, (unsigned) this->cmd_);
+  ESP_LOGCONFIG(TAG, "  连接重试: %u 次  状态帧等待: %ums（0=仅帧送达判据）",
+                (unsigned) this->connect_retries_max_, (unsigned) this->state_wait_ms_);
 }
 
 void XiaomiLockBle::set_ltmk(const std::string &hex) {
@@ -134,17 +136,33 @@ void XiaomiLockBle::control(const lock::LockCall &call) {
 
 // ======================= 连接管理 =======================
 
-void XiaomiLockBle::request_connect_() {
+void XiaomiLockBle::request_connect_(bool reset_retry) {
   if (this->parent() == nullptr) {
     ESP_LOGE(TAG, "未绑定 ble_client");
     this->fail_("no ble_client");
     return;
+  }
+  if (reset_retry) {
+    this->connect_retries_left_ = this->connect_retries_max_;
+    this->connect_retry_at_ms_ = 0;
   }
   this->session_ready_ = false;
   this->services_ready_ = false;
   this->set_phase_(AuthPhase::WAIT_CONNECT, this->auth_timeout_ms_);
   this->parent()->connect();
   ESP_LOGI(TAG, "请求连接门锁…");
+}
+
+bool XiaomiLockBle::schedule_connect_retry_(const char *reason) {
+  if (this->connect_retries_left_ == 0 || this->connect_retry_at_ms_ != 0)
+    return false;
+  this->connect_retries_left_--;
+  this->connect_retry_at_ms_ = millis() + CONNECT_RETRY_DELAY_MS;
+  // 等待重试期间不要把 phase_deadline_ 留在旧的到期点，否则统一超时会抢先判失败。
+  this->phase_deadline_ = this->connect_retry_at_ms_ + this->auth_timeout_ms_;
+  ESP_LOGW(TAG, "%s，%ums 后自动重连（剩余重试 %u 次）", reason,
+           (unsigned) CONNECT_RETRY_DELAY_MS, (unsigned) this->connect_retries_left_);
+  return true;
 }
 
 void XiaomiLockBle::on_search_complete_() {
@@ -166,12 +184,21 @@ void XiaomiLockBle::on_search_complete_() {
     return;
   }
 
-  // 注册 FE95 通知（0x0010 命令字 / 0x0016 可靠通道）
+  // 注册全部 notify。必须在这里（SEARCH_CMPL、父组件释放 GATT 缓存之前）完成；
+  // 若拖到登录后的 WAIT_RESULT 才注册，父组件已 release_services()，会报
+  // "REG_FOR_NOTIFY after services released, notifications not enabled"，
+  // 0x1002/0x1003 永远收不到，真实开锁结果判定就无从谈起。
   if (this->parent()->register_for_notify(this->h_cmd_) != ESP_OK) {
     ESP_LOGW(TAG, "注册 0x0010 notify 失败");
   }
   if (this->parent()->register_for_notify(this->h_channel_) != ESP_OK) {
     ESP_LOGW(TAG, "注册 0x0016 notify 失败");
+  }
+  if (this->h_state_ && this->parent()->register_for_notify(this->h_state_) != ESP_OK) {
+    ESP_LOGW(TAG, "注册 0x1002 notify 失败（无法判定真实开锁结果）");
+  }
+  if (this->h_log_ && this->parent()->register_for_notify(this->h_log_) != ESP_OK) {
+    ESP_LOGW(TAG, "注册 0x1003 notify 失败");
   }
 
   this->services_ready_ = true;
@@ -181,6 +208,10 @@ void XiaomiLockBle::on_search_complete_() {
 
 void XiaomiLockBle::on_disconnected_() {
   ESP_LOGI(TAG, "连接已断开，状态机复位");
+  // 只有「还没建立 GATT 连接就断开」才算可重试的 BLE 连接失败。
+  // 一旦 services_ready_=true，后面掉线属于流程中途断连，直接判失败。
+  const bool was_waiting_connect = (this->phase_ == AuthPhase::WAIT_CONNECT);
+  const bool ever_services_ready = this->services_ready_;
   // 复位所有连接期状态
   this->services_ready_ = false;
   this->session_ready_ = false;
@@ -197,6 +228,20 @@ void XiaomiLockBle::on_disconnected_() {
   memset(this->session_key_, 0, sizeof(this->session_key_));
   memset(this->priv_, 0, sizeof(this->priv_));
 
+  // ESP-IDF 可能同一个失败连接连续上报 DISCONNECT_EVT + CLOSE_EVT；
+  // 第一次已安排重试后，第二次不能被误判为最终失败。
+  if (this->connect_retry_at_ms_ != 0) {
+    ESP_LOGD(TAG, "重试等待中，忽略重复断开事件");
+    return;
+  }
+
+  // 门锁 BLE 可连接窗口间歇，首次 connect 经常 20s 超时（status=133）；
+  // 未进入 GATT 流程前自动重试一次，不消耗 CTR、不发布失败、不重置本轮计时。
+  if (was_waiting_connect && !ever_services_ready &&
+      this->schedule_connect_retry_("连接未建立")) {
+    return;
+  }
+
   if (this->phase_ == AuthPhase::WAIT_CONNECT || this->phase_ == AuthPhase::START_CMD ||
       this->phase_ == AuthPhase::CLIENT_PUB_TX || this->phase_ == AuthPhase::WAIT_DEV_PUB ||
       this->phase_ == AuthPhase::CONFIRM_TX || this->phase_ == AuthPhase::WAIT_RESULT) {
@@ -205,8 +250,12 @@ void XiaomiLockBle::on_disconnected_() {
     this->pending_unlock_ = false;
     this->publish_state(lock::LOCK_STATE_JAMMED);
     // 连接建立后中途掉线：这是一次真实失败，结果传感器要留痕。
-    char reason[64];
-    snprintf(reason, sizeof(reason), "连接中断@%s", at);
+    char reason[96];
+    if (was_waiting_connect && !ever_services_ready && this->connect_retries_left_ == 0)
+      snprintf(reason, sizeof(reason), "连接中断@%s(自动重试%u次后)", at,
+               (unsigned) this->connect_retries_max_);
+    else
+      snprintf(reason, sizeof(reason), "连接中断@%s", at);
     this->publish_result_(false, reason);
   } else {
     this->phase_ = AuthPhase::IDLE;
@@ -232,12 +281,17 @@ void XiaomiLockBle::fail_(const char *reason) {
     this->parent()->disconnect();
 }
 
-void XiaomiLockBle::finish_ok_() {
-  ESP_LOGI(TAG, "✔ 开锁帧已送达，状态更新为 %s", target_state_ == lock::LOCK_STATE_UNLOCKED ? "UNLOCKED" : "LOCKED");
+void XiaomiLockBle::finish_ok_(const char *evidence) {
+  ESP_LOGI(TAG, "✔ 开锁成功，状态更新为 %s（判据: %s）",
+           target_state_ == lock::LOCK_STATE_UNLOCKED ? "UNLOCKED" : "LOCKED",
+           evidence == nullptr ? "帧送达" : evidence);
   const char *what = target_state_ == lock::LOCK_STATE_UNLOCKED ? "开锁" :
                      (target_state_ == lock::LOCK_STATE_LOCKED ? "上锁/反锁" : "动作");
-  char publish_reason[64];
-  snprintf(publish_reason, sizeof(publish_reason), "%s成功", what);
+  char publish_reason[96];
+  if (evidence == nullptr)
+    snprintf(publish_reason, sizeof(publish_reason), "%s成功", what);
+  else
+    snprintf(publish_reason, sizeof(publish_reason), "%s成功·%s", what, evidence);
   this->publish_result_(true, publish_reason);
   this->publish_state(this->target_state_);
   this->phase_ = AuthPhase::DONE;
@@ -296,9 +350,9 @@ void XiaomiLockBle::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_
       } else if (handle == this->h_channel_) {
         this->on_channel_notify_(data, len);
       } else if (handle == this->h_state_) {
-        this->on_state_notify_(data, len, "0x1002");
+        this->on_state_notify_(data, len, true);   // 0x1002：开锁结果
       } else if (handle == this->h_log_) {
-        this->on_state_notify_(data, len, "0x1003");
+        this->on_state_notify_(data, len, false);  // 0x1003：锁事件日志
       }
       break;
     }
@@ -524,16 +578,28 @@ void XiaomiLockBle::on_cmd_notify_(const uint8_t *data, size_t len) {
 
 // ======================= 0x1002 / 0x1003 状态 =======================
 
-void XiaomiLockBle::on_state_notify_(const uint8_t *data, size_t len, const char *which) {
-  // 上行帧用 devKey 解密；解不开只记日志，绝不作为开锁成功判据
+void XiaomiLockBle::on_state_notify_(const uint8_t *data, size_t len, bool is_state) {
+  // 上行帧用 devKey 解密（w50.OooO0O0 / a28.OoooOo0，AES-CCM + MIC 校验）。
+  const char *which = is_state ? "0x1002" : "0x1003";
   ESP_LOGI(TAG, "%s RX %s", which, format_hex_pretty(data, len).c_str());
   if (!this->session_ready_ || len < 7) return;
   std::vector<uint8_t> plain;
   if (xiaomi_lock::parse_lock_frame(this->session_key_, data, len, 0, plain)) {
-    this->state_frame_seen_ = true;
     if (!plain.empty()) this->last_state_plain_ = plain[0];
-    ESP_LOGI(TAG, "%s 解密成功 plain=%s（0x00=命令已接受，非动作完成确认）",
-             which, format_hex_pretty(plain).c_str());
+    ESP_LOGI(TAG, "%s 解密成功 plain=%s", which, format_hex_pretty(plain).c_str());
+    if (is_state) {
+      // 0x1002 = c60.java「decrypt lock state」，明文首字节即开锁操作结果：
+      //   0x00 = 设备确认命令已执行（真机 ctr=3/6 开门那两轮实测都是 00）；
+      //   其它 = 设备回绝/异常。这是比「0x1001 写成功」更真实的执行结果。
+      this->state_frame_seen_ = true;
+      this->state_ok_ = !plain.empty() && plain[0] == 0x00;
+      ESP_LOGI(TAG, "开锁真实结果(0x1002): %s (plain[0]=0x%02X)",
+               this->state_ok_ ? "成功/已执行" : "失败/被回绝",
+               (unsigned) this->last_state_plain_);
+    } else {
+      ESP_LOGI(TAG, "锁事件日志(0x1003) plain=%s（d60 → /device/event，不作开锁判据）",
+               format_hex_pretty(plain).c_str());
+    }
   } else {
     ESP_LOGW(TAG, "%s 解密未通过（格式/方向待确认，忽略）", which);
   }
@@ -622,6 +688,17 @@ void XiaomiLockBle::loop() {
 
   switch (this->phase_) {
     case AuthPhase::WAIT_CONNECT:
+      // 自动重连等待窗口：不重置 attempt_started_ms_、不消耗 CTR、
+      // 不发布结果；时间到了才真正再发一次 connect()。
+      if (this->connect_retry_at_ms_ != 0) {
+        if (millis() < this->connect_retry_at_ms_)
+          break;
+        this->connect_retry_at_ms_ = 0;
+        ESP_LOGI(TAG, "自动重试连接门锁…（剩余重试 %u 次）",
+                 (unsigned) this->connect_retries_left_);
+        this->request_connect_(false);
+        break;
+      }
       if (this->services_ready_) {
         // 生成一次性 P-256 密钥对（前向安全）
         if (!ecdh_p256_generate(this->priv_, this->client_pub_)) {
@@ -696,9 +773,10 @@ void XiaomiLockBle::loop() {
           this->fail_("登录被设备拒绝");
           break;
         }
-        // Step 8：先订阅状态/日志，再提交计数器并写 0x1001
-        if (this->h_state_) this->parent()->register_for_notify(this->h_state_);
-        if (this->h_log_) this->parent()->register_for_notify(this->h_log_);
+        // Step 8：notify 已在 SEARCH_CMPL 阶段注册完毕，这里直接写 0x1001。
+        // 提交计数器前重置本轮的真实结果标志，避免沿用上一轮的值。
+        this->state_frame_seen_ = false;
+        this->state_ok_ = false;
         this->save_counter_();
         std::vector<uint8_t> frame;
         if (!make_lock_frame(this->session_key_, this->cmd_, this->ctr_lo_, this->ctr_hi_, frame)) {
@@ -708,13 +786,27 @@ void XiaomiLockBle::loop() {
         ESP_LOGI(TAG, "Step8 写 0x1001 开锁帧 %s (cmd=%u ctr=%u/%u)",
                  format_hex_pretty(frame).c_str(), (unsigned) this->cmd_, (unsigned) this->ctr_lo_, (unsigned) this->ctr_hi_);
         this->queue_write_(this->h_lock_write_, frame, true);
-        this->set_phase_(AuthPhase::COLLECT_STATE, 3000);
+        this->set_phase_(AuthPhase::COLLECT_STATE, this->state_wait_ms_);
       }
       break;
 
     case AuthPhase::COLLECT_STATE:
-      // 状态帧只记日志；3 秒收集窗口结束即视为已完成（现场动作是最终判据）
-      if (this->phase_expired_()) this->finish_ok_();
+      // 以 0x1002 解密明文作为「真实执行结果」判据（对齐 APK c60 → ka0）：
+      //   plain[0]=0x00 → 设备已执行，成功；其它 → 被回绝，失败。
+      // 状态帧可能在写帧后几百 ms 内就到，无需等满 state_wait_ms。
+      if (this->state_frame_seen_) {
+        if (this->state_ok_) {
+          this->finish_ok_("状态帧确认成功");
+        } else {
+          char reason[64];
+          snprintf(reason, sizeof(reason), "设备回绝(0x1002=0x%02X)", (unsigned) this->last_state_plain_);
+          this->fail_(reason);
+        }
+        break;
+      }
+      // 窗口耗尽仍未收到 0x1002：诚实降级为「帧送达」判据，并在结果里标注，
+      // 不把「没收到确认」误报成开锁成功。state_wait_ms=0 时立即走此分支。
+      if (this->phase_expired_()) this->finish_ok_("帧送达·未获状态确认");
       break;
 
     case AuthPhase::UNLOCK_WRITE:  // 保留阶段；实际写在 WAIT_RESULT 里完成
@@ -729,7 +821,11 @@ void XiaomiLockBle::loop() {
   if (this->phase_expired_() && this->phase_ != AuthPhase::IDLE &&
       this->phase_ != AuthPhase::DONE && this->phase_ != AuthPhase::FAILED &&
       this->phase_ != AuthPhase::COLLECT_STATE) {
-    this->fail_("阶段超时");
+    // 等连接阶段若连 disconnect 事件都没来（纯 30s 超时），也走同一条重试路径。
+    if (!(this->phase_ == AuthPhase::WAIT_CONNECT && !this->services_ready_ &&
+          this->schedule_connect_retry_("连接等待超时"))) {
+      this->fail_("阶段超时");
+    }
   }
 }
 

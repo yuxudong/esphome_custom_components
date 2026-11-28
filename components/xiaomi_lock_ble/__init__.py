@@ -25,6 +25,8 @@ CONF_SETTLE_MS = "settle_ms"
 CONF_CTR_LO = "ctr_lo"
 CONF_CTR_HI = "ctr_hi"
 CONF_RESULT_TEXT_SENSOR = "result_text_sensor"
+CONF_CONNECT_RETRIES = "connect_retries"
+CONF_STATE_WAIT_MS = "state_wait_ms"
 
 xiaomi_lock_ble_ns = cg.esphome_ns.namespace("xiaomi_lock_ble")
 XiaomiLockBle = xiaomi_lock_ble_ns.class_(
@@ -62,6 +64,11 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_SETTLE_MS, default=150): cv.positive_int,
             cv.Optional(CONF_CTR_LO): cv.int_range(min=0, max=0xFFFF),
             cv.Optional(CONF_CTR_HI, default=0): cv.int_range(min=0, max=0xFFFF),
+            # 连接未建立（门锁 BLE 睡眠窗口/status=133）时的自动重连次数，默认 1。
+            cv.Optional(CONF_CONNECT_RETRIES, default=1): cv.int_range(min=0, max=10),
+            # 写 0x1001 后等待 0x1002 真实状态帧的窗口（毫秒）。默认 5000；
+            # 设 0 表示不等待状态帧，退回旧的「帧送达即成功」判据。
+            cv.Optional(CONF_STATE_WAIT_MS, default=5000): cv.positive_int,
             # 可选：把每轮开锁的结果（成功/失败+原因+阶段+计数器+运行时长）
             # 发布成 text_sensor，HA recorder 会自动存历史，dashboard 日志关掉也能查。
             cv.Optional(CONF_RESULT_TEXT_SENSOR): text_sensor.text_sensor_schema(),
@@ -120,6 +127,8 @@ async def to_code(config):
     cg.add(var.set_step_timeout_ms(config[CONF_STEP_TIMEOUT]))
     cg.add(var.set_auth_timeout_ms(config[CONF_AUTH_TIMEOUT]))
     cg.add(var.set_settle_ms(config[CONF_SETTLE_MS]))
+    cg.add(var.set_connect_retries(config[CONF_CONNECT_RETRIES]))
+    cg.add(var.set_state_wait_ms(config[CONF_STATE_WAIT_MS]))
     if CONF_CTR_LO in config:
         cg.add(var.set_ctr_lo(config[CONF_CTR_LO]))
         cg.add(var.set_ctr_hi(config[CONF_CTR_HI]))
