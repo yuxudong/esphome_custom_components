@@ -9,11 +9,12 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import ble_client
 import esphome.components.lock as lock_component
+import esphome.components.text_sensor as text_sensor
 from esphome.const import CONF_ID
 
 CODEOWNERS = ["@Yuxudong"]
 DEPENDENCIES = ["ble_client", "esp32_ble_tracker", "lock"]
-AUTO_LOAD = ["lock"]
+AUTO_LOAD = ["lock", "text_sensor"]
 
 CONF_LTMK = "ltmk"
 CONF_CMD = "cmd"
@@ -22,6 +23,7 @@ CONF_AUTH_TIMEOUT = "auth_timeout_ms"
 CONF_SETTLE_MS = "settle_ms"
 CONF_CTR_LO = "ctr_lo"
 CONF_CTR_HI = "ctr_hi"
+CONF_RESULT_TEXT_SENSOR = "result_text_sensor"
 
 xiaomi_lock_ble_ns = cg.esphome_ns.namespace("xiaomi_lock_ble")
 XiaomiLockBle = xiaomi_lock_ble_ns.class_(
@@ -59,6 +61,9 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_SETTLE_MS, default=150): cv.positive_int,
             cv.Optional(CONF_CTR_LO): cv.int_range(min=0, max=0xFFFF),
             cv.Optional(CONF_CTR_HI, default=0): cv.int_range(min=0, max=0xFFFF),
+            # 可选：把每轮开锁的结果（成功/失败+原因+阶段+计数器+运行时长）
+            # 发布成 text_sensor，HA recorder 会自动存历史，dashboard 日志关掉也能查。
+            cv.Optional(CONF_RESULT_TEXT_SENSOR): text_sensor.text_sensor_schema(),
         }
     )
     .extend(ble_client.BLE_CLIENT_SCHEMA)
@@ -117,3 +122,6 @@ async def to_code(config):
     if CONF_CTR_LO in config:
         cg.add(var.set_ctr_lo(config[CONF_CTR_LO]))
         cg.add(var.set_ctr_hi(config[CONF_CTR_HI]))
+    if CONF_RESULT_TEXT_SENSOR in config:
+        result_ts = await text_sensor.new_text_sensor(config[CONF_RESULT_TEXT_SENSOR])
+        cg.add(var.set_result_text_sensor(result_ts))

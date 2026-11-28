@@ -119,12 +119,15 @@ void XiaomiLockBle::control(const lock::LockCall &call) {
   if (!this->ltmk_valid_) {
     ESP_LOGE(TAG, "LTMK 未配置，无法开锁");
     this->publish_state(lock::LOCK_STATE_JAMMED);
+    this->attempt_started_ms_ = millis();
+    this->publish_result_(false, "LTMK 未配置");
     return;
   }
 
   this->cmd_ = cmd;
   this->target_state_ = target;
   this->pending_unlock_ = true;
+  this->attempt_started_ms_ = millis();
   this->publish_state(target);  // 假定状态：先更新 UI，真机动作为最终判据
   this->request_connect_();
 }
@@ -197,9 +200,14 @@ void XiaomiLockBle::on_disconnected_() {
   if (this->phase_ == AuthPhase::WAIT_CONNECT || this->phase_ == AuthPhase::START_CMD ||
       this->phase_ == AuthPhase::CLIENT_PUB_TX || this->phase_ == AuthPhase::WAIT_DEV_PUB ||
       this->phase_ == AuthPhase::CONFIRM_TX || this->phase_ == AuthPhase::WAIT_RESULT) {
+    const char *at = phase_name(this->phase_);
     this->phase_ = AuthPhase::FAILED;
     this->pending_unlock_ = false;
     this->publish_state(lock::LOCK_STATE_JAMMED);
+    // 连接建立后中途掉线：这是一次真实失败，结果传感器要留痕。
+    char reason[64];
+    snprintf(reason, sizeof(reason), "连接中断@%s", at);
+    this->publish_result_(false, reason);
   } else {
     this->phase_ = AuthPhase::IDLE;
   }
@@ -209,7 +217,11 @@ void XiaomiLockBle::on_disconnected_() {
 }
 
 void XiaomiLockBle::fail_(const char *reason) {
-  ESP_LOGE(TAG, "开锁流程失败: %s（阶段 %s）", reason, phase_name(this->phase_));
+  const char *at = phase_name(this->phase_);
+  ESP_LOGE(TAG, "开锁流程失败: %s（阶段 %s）", reason, at);
+  char publish_reason[96];
+  snprintf(publish_reason, sizeof(publish_reason), "%s@%s", reason, at);
+  this->publish_result_(false, publish_reason);
   this->phase_ = AuthPhase::FAILED;
   this->pending_unlock_ = false;
   this->publish_state(lock::LOCK_STATE_JAMMED);
@@ -222,11 +234,30 @@ void XiaomiLockBle::fail_(const char *reason) {
 
 void XiaomiLockBle::finish_ok_() {
   ESP_LOGI(TAG, "✔ 开锁帧已送达，状态更新为 %s", target_state_ == lock::LOCK_STATE_UNLOCKED ? "UNLOCKED" : "LOCKED");
+  const char *what = target_state_ == lock::LOCK_STATE_UNLOCKED ? "开锁" :
+                     (target_state_ == lock::LOCK_STATE_LOCKED ? "上锁/反锁" : "动作");
+  char publish_reason[64];
+  snprintf(publish_reason, sizeof(publish_reason), "%s成功", what);
+  this->publish_result_(true, publish_reason);
   this->publish_state(this->target_state_);
   this->phase_ = AuthPhase::DONE;
   this->pending_unlock_ = false;
   if (this->parent() != nullptr && this->parent()->connected())
     this->parent()->disconnect();
+}
+
+void XiaomiLockBle::publish_result_(bool ok, const char *reason) {
+  if (this->result_text_sensor_ == nullptr)
+    return;
+  // 格式：成功|原因|cmd|ctr|耗时。每次都带运行时长，避免连续两次同文本被
+  // HA recorder 去重（recorder 对相同 state 不新插记录）；时间戳由 HA 自己记。
+  uint32_t elapsed = this->attempt_started_ms_ ? (millis() - this->attempt_started_ms_) : 0;
+  char buf[192];
+  snprintf(buf, sizeof(buf), "%s | %s | cmd=%u | ctr=%u/%u | %ums",
+           ok ? "SUCCESS" : "FAIL", reason == nullptr ? "" : reason,
+           (unsigned) this->cmd_, (unsigned) this->ctr_lo_, (unsigned) this->ctr_hi_,
+           (unsigned) elapsed);
+  this->result_text_sensor_->publish_state(buf);
 }
 
 // ======================= GATT 事件 =======================

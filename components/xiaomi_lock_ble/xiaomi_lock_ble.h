@@ -35,6 +35,7 @@
 #include "esphome/core/preferences.h"
 #include "esphome/components/ble_client/ble_client.h"
 #include "esphome/components/lock/lock.h"
+#include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
 
 #include <cstdint>
@@ -111,6 +112,7 @@ class XiaomiLockBle final : public Component,
   void set_settle_ms(uint32_t ms) { this->settle_ms_ = ms; }
   void set_ctr_lo(uint16_t lo) { this->ctr_override_lo_ = lo; this->has_ctr_override_ = true; }
   void set_ctr_hi(uint16_t hi) { this->ctr_override_hi_ = hi; }
+  void set_result_text_sensor(text_sensor::TextSensor *ts) { this->result_text_sensor_ = ts; }
 
   // lock 平台：control() 是唯一的动作入口（lock/unlock/open 都会进这里）
   void control(const lock::LockCall &call) override;
@@ -126,6 +128,9 @@ class XiaomiLockBle final : public Component,
   void on_disconnected_();
   void fail_(const char *reason);
   void finish_ok_();
+  // 把每轮结果发布到可选 text_sensor（成功/失败+原因+阶段+ctr+运行时长）。
+  // HA recorder 会自动记录每次状态变化，dashboard 日志关掉后仍可查历史。
+  void publish_result_(bool ok, const char *reason);
 
   // ---- 可靠通道 0x0016 ----
   void queue_write_(uint16_t handle, const std::vector<uint8_t> &data, bool with_response);
@@ -210,6 +215,8 @@ class XiaomiLockBle final : public Component,
   uint8_t result_code_{0};
   uint8_t last_state_plain_{0};
   bool state_frame_seen_{false};
+  uint32_t attempt_started_ms_{0};   // 本轮 control() 起点，用于结果里的耗时
+  text_sensor::TextSensor *result_text_sensor_{nullptr};
 
   // 计数器（NVS）
   ESPPreferenceObject ctr_pref_;
