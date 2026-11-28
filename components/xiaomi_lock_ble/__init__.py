@@ -11,6 +11,7 @@ from esphome.components import ble_client
 import esphome.components.lock as lock_component
 import esphome.components.text_sensor as text_sensor
 from esphome.const import CONF_ID
+from esphome.core import CORE
 
 CODEOWNERS = ["@Yuxudong"]
 DEPENDENCIES = ["ble_client", "esp32_ble_tracker", "lock"]
@@ -123,5 +124,11 @@ async def to_code(config):
         cg.add(var.set_ctr_lo(config[CONF_CTR_LO]))
         cg.add(var.set_ctr_hi(config[CONF_CTR_HI]))
     if CONF_RESULT_TEXT_SENSOR in config:
+        # ESPHome 的 writer 只复制出现在 CORE.config 顶层段里的组件源码。
+        # 结果传感器是 lock 平台的子项，单靠 AUTO_LOAD 只会打开 USE_TEXT_SENSOR，
+        # 不会复制 text_sensor.h/.cpp；这里补一个空的顶层 text_sensor 段，让
+        # writer 把源码带进 build/src。用户 YAML 里就不需要额外写占位传感器了。
+        text_sensor_conf = CORE.config.setdefault("text_sensor", [])
+        await text_sensor.to_code(text_sensor_conf)
         result_ts = await text_sensor.new_text_sensor(config[CONF_RESULT_TEXT_SENSOR])
         cg.add(var.set_result_text_sensor(result_ts))
