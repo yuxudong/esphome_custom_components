@@ -1,0 +1,50 @@
+# 把 esphome_components 文件夹放到本 YAML 同级目录，或改成绝对路径
+external_components:
+  - source:
+      type: local
+      path: esphome_components
+    components: [json_serial_bridge]
+
+logger:
+  baud_rate: 0          # 可选：ESP32 上可关掉 USB 日志，避免和下面的 UART 抢引脚
+
+uart:
+  - id: uart_bus
+    tx_pin: GPIO17
+    rx_pin: GPIO16
+    baud_rate: 115200
+
+# 下面这些传感器只是示例。组件会自动遍历 App 里所有已注册实体，
+# 不需要在这里逐个列出传感器 ID。
+sensor:
+  - platform: dht
+    pin: GPIO4
+    model: DHT22
+    temperature:
+      name: "Temperature"
+    humidity:
+      name: "Humidity"
+    update_interval: 10s
+
+binary_sensor:
+  - platform: gpio
+    pin: GPIO5
+    name: "Motion"
+
+text_sensor:
+  - platform: wifi_info
+    ssid:
+      name: "WiFi SSID"
+
+json_serial_bridge:
+  id: json_bridge
+  uart_id: uart_bus
+  update_interval: 5s
+  include_internal: false          # 是否包含 internal: true 的实体
+  include_unavailable: true        # 尚无状态的实体是否输出（value 为 null）
+  include_binary_sensors: true
+  include_text_sensors: true
+  append_newline: true             # 每条 JSON 后加 \n，方便按行解析
+
+# 输出示例（单行）：
+# {"ts":123456,"sensors":{"temperature":{"name":"Temperature","state":"ok","value":23.625,"unit":"°C"},"humidity":{"name":"Humidity","state":"ok","value":51,"unit":"%"}},"binary_sensors":{"motion":{"name":"Motion","state":"ok","value":true}},"text_sensors":{"wifi_ssid":{"name":"WiFi SSID","state":"ok","value":"home"}}}
