@@ -8,7 +8,7 @@
 #ifdef USE_ESP32
 
 #include "esphome/core/log.h"
-#include "esphome/core/helpers.h"  // parse_hex / format_hex_pretty
+#include "esphome/core/helpers.h"  // parse_hex（hex 格式化本组件自带，不依赖 ESPHome 版本）
 
 #include <cstdio>
 #include <cstring>
@@ -45,6 +45,21 @@ static inline uint8_t gmul_(uint8_t a, uint8_t b) {
   uint8_t r = 0;
   while (b) { if (b & 1) r ^= a; a = xtime_(a); b >>= 1; }
   return r;
+}
+
+// 自带 hex 格式化，输出 "01 10 09 ..." 风格。
+// 不用 ESPHome 的 format_hex_pretty：新版已改名 format_hex_pretty_to，
+// 签名也变了，自带实现可跨 ESPHome 版本稳定编译。
+static std::string hex_pretty_(const uint8_t *data, size_t len) {
+  static const char digits[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(len * 3);
+  for (size_t i = 0; i < len; i++) {
+    if (i != 0) out.push_back(' ');
+    out.push_back(digits[data[i] >> 4]);
+    out.push_back(digits[data[i] & 0x0F]);
+  }
+  return out;
 }
 
 // ======================= 生命周期 =======================
@@ -191,7 +206,7 @@ bool StoveBle::parse_device(const espbt::ESPBTDevice &device) {
     memset(plain, 0, 12);
     if (!this->decrypt_frame_(d.data(), d.size(), plain)) continue;
 
-    std::string plain_hex = format_hex_pretty(plain, 12);
+    std::string plain_hex = hex_pretty_(plain, 12);
     if (plain_hex == this->last_plain_hex_) continue;  // 去重
     this->last_plain_hex_ = plain_hex;
 
