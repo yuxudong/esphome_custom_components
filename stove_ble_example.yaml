@@ -1,0 +1,68 @@
+# 烟灶联动：灶具 MiBeacon 广播解密 —— stove_ble 组件示例
+# 完全脱离烟机，ESP32-C3 直接抓 7C:C2:94:4C:98:75 广播并解密火力
+substitutions:
+  name: stove-sniffer
+
+esphome:
+  name: ${name}
+  friendly_name: ${name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+wifi:
+  ap: {}
+
+captive_portal:
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/yuxudong/esphome_custom_components
+      ref: main
+    components: [stove_ble]
+
+# 被动扫描即可（active: false 省电，广播帧足够解火力）
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+
+stove_ble:
+  id: stove_hub
+  mac_address: "7C:C2:94:4C:98:75"
+  bindkey: !secret stove_bindkey
+  left_fire_raw:
+    name: "Stove Left Fire Raw"
+  right_fire_raw:
+    name: "Stove Right Fire Raw"
+  left_level:
+    name: "Stove Left Level"
+  right_level:
+    name: "Stove Right Level"
+  aux:
+    name: "Stove Aux"
+  decrypted_text:
+    name: "Stove Decrypted"
+
+# 可选：BLE presence + RSSI（沿用原 stove-sniffer 的实体名）
+binary_sensor:
+  - platform: ble_presence
+    mac_address: "7C:C2:94:4C:98:75"
+    name: "burning"
+    timeout: 20s
+
+sensor:
+  - platform: ble_rssi
+    mac_address: "7C:C2:94:4C:98:75"
+    name: "rssi"
