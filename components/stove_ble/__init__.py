@@ -11,6 +11,7 @@
     nonce   = MAC[::-1](6) + PID(2) + counter(1) + ext_counter(3)
     AAD     = 0x11 ; tag = 4 ; payload = 12B
     object  = 0x1001 (火力)，payload[1]=左灶火力, payload[3]=右灶火力
+- 关火兜底：超过 off_timeout 没收到有效广播就把左右火力/档位清零（默认15s）。
 
 合规：仅用于本人所有的设备。
 """
@@ -40,6 +41,9 @@ CONFIG_SCHEMA = (
             cv.GenerateID(): cv.declare_id(StoveBle),
             cv.Required(CONF_BINDKEY): cv.bind_key,
             cv.Required(CONF_MAC_ADDRESS): cv.mac_address,
+            # 超时判定关火：超过该时间没收到灶具广播就把左右火力清零。
+            # 灶具正常约 10s 发一帧，默认 15s（比正常间隔有余量，又不至于误判）。
+            cv.Optional("off_timeout", default="15s"): cv.positive_time_period_milliseconds,
             # 左/右灶火力原始值（0 / 1e / 3c / 5a / ff）
             cv.Optional("left_fire_raw"): sensor.sensor_schema(
                 accuracy_decimals=0, state_class=STATE_CLASS_MEASUREMENT
@@ -81,6 +85,7 @@ async def to_code(config):
 
     cg.add(var.set_address(config[CONF_MAC_ADDRESS].as_hex))
     cg.add(var.set_bindkey(config[CONF_BINDKEY]))
+    cg.add(var.set_off_timeout(config["off_timeout"].total_milliseconds))
 
     for key, setter in (
         ("left_fire_raw", "set_left_fire_raw"),

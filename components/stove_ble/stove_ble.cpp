@@ -8,6 +8,7 @@
 #ifdef USE_ESP32
 
 #include "esphome/core/log.h"
+#include "esphome/core/hal.h"  // millis()
 #include "esphome/core/helpers.h"  // parse_hex（hex 格式化本组件自带，不依赖 ESPHome 版本）
 
 #include <cstdio>
@@ -73,10 +74,30 @@ void StoveBle::setup() {
                 this->address_str_.c_str());
 }
 
+void StoveBle::loop() {
+  // 超过 off_timeout_ms 未收到有效帧 -> 判定灶具关闭，把左右火力/档位清零。
+  // 只发布一次（closed_reported_），避免每个 loop 重复刷 0。
+  if (!this->bindkey_valid_ || this->off_timeout_ms_ == 0 || this->last_frame_ms_ == 0)
+    return;
+  if (this->closed_reported_) return;
+  if (millis() - this->last_frame_ms_ < this->off_timeout_ms_) return;
+
+  this->closed_reported_ = true;
+  if (this->left_fire_raw_ != nullptr) this->left_fire_raw_->publish_state(0);
+  if (this->right_fire_raw_ != nullptr) this->right_fire_raw_->publish_state(0);
+  if (this->left_level_ != nullptr) this->left_level_->publish_state(0);
+  if (this->right_level_ != nullptr) this->right_level_->publish_state(0);
+  // aux 是电量/状态，不随关火清零，保留最后一次值。
+  if (this->decrypted_text_ != nullptr) this->decrypted_text_->publish_state("OFF (timeout)");
+  ESP_LOGI(TAG, "%u ms 未收到广播，判定灶具已关闭", this->off_timeout_ms_);
+}
+
 void StoveBle::dump_config() {
   ESP_LOGCONFIG(TAG, "StoveBle (灶具 MiBeacon 解密):");
   ESP_LOGCONFIG(TAG, "  MAC: %s", this->address_str_.c_str());
   ESP_LOGCONFIG(TAG, "  bindkey: %s", this->bindkey_valid_ ? "已配置(16B, 未打印)" : "未配置/非法");
+  ESP_LOGCONFIG(TAG, "  关火超时: %u ms%s", this->off_timeout_ms_,
+                this->off_timeout_ms_ == 0 ? " (禁用)" : "");
 }
 
 void StoveBle::set_address(const std::string &mac) {
@@ -220,8 +241,16 @@ bool StoveBle::parse_device(const espbt::ESPBTDevice &device) {
     memset(plain, 0, 12);
     if (!this->decrypt_frame_(d.data(), d.size(), plain)) continue;
 
+    // 收到一帧 MIC 校验通过的广播，说明灶具在线：刷新心跳、撤销"已关火"判定。
+    // 放在去重之前，这样即使 payload 与上一帧相同（灶具常发同状态帧）也算在线。
+    this->last_frame_ms_ = millis();
+    const bool was_closed = this->closed_reported_;
+    if (was_closed) this->closed_reported_ = false;
+
     std::string plain_hex = hex_pretty_(plain, 12);
-    if (plain_hex == this->last_plain_hex_) continue;  // 去重
+    // 去重；但从"已关火"恢复时必须重发一次真实火力（此前被 loop() 清零了），
+    // 否则 payload 与关火前相同的话，传感器会一直卡在 0。
+    if (plain_hex == this->last_plain_hex_ && !was_closed) continue;
     this->last_plain_hex_ = plain_hex;
 
     uint8_t left = plain[4];   // payload[1]

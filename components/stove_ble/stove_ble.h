@@ -13,6 +13,8 @@
  *
  * 火力值: 0=关, 0x1e=小火, 0x3c=中火, 0x5a=大火, 0xff=爆炒/最大
  * 档位映射: 0/1/2/3/4
+ *
+ * 关火兜底: 超过 off_timeout 没收到有效广播 -> 左右火力/档位清零。
  */
 #pragma once
 
@@ -35,7 +37,7 @@ namespace espbt = esphome::esp32_ble_tracker;
 class StoveBle final : public Component, public espbt::ESPBTDeviceListener {
  public:
   void setup() override;
-  void loop() override {}
+  void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
@@ -43,6 +45,7 @@ class StoveBle final : public Component, public espbt::ESPBTDeviceListener {
   void set_address(const std::string &mac);
   void set_address(uint64_t mac);  // 新版 ESPHome 把 mac_address 校验为整数时走这里
   void set_bindkey(const std::string &hex);
+  void set_off_timeout(uint32_t ms) { this->off_timeout_ms_ = ms; }  // 超时判定关火，0=禁用
   void set_left_fire_raw(sensor::Sensor *s) { this->left_fire_raw_ = s; }
   void set_right_fire_raw(sensor::Sensor *s) { this->right_fire_raw_ = s; }
   void set_left_level(sensor::Sensor *s) { this->left_level_ = s; }
@@ -68,6 +71,10 @@ class StoveBle final : public Component, public espbt::ESPBTDeviceListener {
   bool bindkey_valid_{false};
   uint8_t mac_rev_[6]{0};  // MAC 小端原样（nonce 用），来自 set_address 反转
   std::string address_str_{};
+
+  uint32_t off_timeout_ms_{15000};  // 超过此时间未收到灶具广播 -> 判定关火
+  uint32_t last_frame_ms_{0};       // 最近一次成功解密帧的时间(millis)
+  bool closed_reported_{false};     // 是否已经发布过"关火"，避免每 loop 重复发布
 
   sensor::Sensor *left_fire_raw_{nullptr};
   sensor::Sensor *right_fire_raw_{nullptr};
