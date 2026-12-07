@@ -92,6 +92,20 @@ void StoveBle::set_address(const std::string &mac) {
   for (int i = 0; i < 6; i++) this->mac_rev_[i] = mac_be[5 - i];
 }
 
+void StoveBle::set_address(uint64_t mac) {
+  // 新版 ESPHome 把 mac_address 校验为整数，例如 0x7CC2944C9875ULL（大端）。
+  // 转成与字符串版完全一致的 mac_rev_（小端原样），并回填可读字符串。
+  uint8_t mac_be[6];
+  for (int i = 0; i < 6; i++)
+    mac_be[i] = (uint8_t) ((mac >> (8 * (5 - i))) & 0xFF);
+  for (int i = 0; i < 6; i++) this->mac_rev_[i] = mac_be[5 - i];
+
+  char tmp[24];
+  snprintf(tmp, sizeof(tmp), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac_be[0], mac_be[1], mac_be[2], mac_be[3], mac_be[4], mac_be[5]);
+  this->address_str_ = tmp;
+}
+
 void StoveBle::set_bindkey(const std::string &hex) {
   this->bindkey_valid_ = parse_hex(hex, this->bindkey_, sizeof(this->bindkey_));
   if (!this->bindkey_valid_) {

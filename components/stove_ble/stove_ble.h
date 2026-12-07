@@ -41,6 +41,7 @@ class StoveBle final : public Component, public espbt::ESPBTDeviceListener {
 
   // ---- 配置注入（Python codegen 调用） ----
   void set_address(const std::string &mac);
+  void set_address(uint64_t mac);  // 新版 ESPHome 把 mac_address 校验为整数时走这里
   void set_bindkey(const std::string &hex);
   void set_left_fire_raw(sensor::Sensor *s) { this->left_fire_raw_ = s; }
   void set_right_fire_raw(sensor::Sensor *s) { this->right_fire_raw_ = s; }
