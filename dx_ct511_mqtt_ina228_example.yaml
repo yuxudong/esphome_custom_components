@@ -1,0 +1,151 @@
+# =============================================================================
+# DX-PJ14-V1.1 + INA228 硬件电荷累加库仑计（48V 铅酸 / 52V 锂电通用）
+# 与 4g_mqtt_ina237.yaml 的差异：INA228 有 40-bit 硬件电荷/能量累加寄存器，
+# 无需软件积分；共模 -0.3~85V，直接测 48V/52V 电池组高边，不用分压。
+# =============================================================================
+
+esphome:
+  name: dx-ct511-gateway
+  friendly_name: "4G MQTT 网关"
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  logs:
+    dx_ct511_mqtt: DEBUG
+
+uart:
+  id: uart_4g
+  tx_pin: GPIO5
+  rx_pin: GPIO4
+  baud_rate: 115200
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/yuxudong/esphome_custom_components
+    components: [dx_ct511_mqtt]
+
+wifi:
+  ap: { }
+
+web_server:
+captive_portal:
+improv_serial:
+
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+  - platform: web_server
+
+i2c:
+  id: i2c_ina228
+  sda: GPIO6
+  scl: GPIO7
+  frequency: 400kHz
+  scan: true
+
+dx_ct511_mqtt:
+  id: cat1
+  uart_id: uart_4g
+
+  mqtt_host: "your.mqtt.broker"
+  mqtt_port: 1883
+  mqtt_version: 4
+  client_id: "esphome-dx-ct511-gateway"
+  username: "your_user"
+  password: "your_pass"
+  keepalive: 60
+  qos: 0
+  retain: false
+
+  publish_mode: json
+  topic: "esphome/dx-ct511-gateway/state"
+  publish_interval: 60s
+  publish_on_change: true
+  change_debounce: 2s
+  check_interval: 60s
+  boot_delay: 3s
+  max_payload: 4096
+  tcp_bridge_port: 6638
+  tcp_bridge_mode: spy
+
+sensor:
+  - platform: ina2xx_i2c
+    id: ina228
+    model: INA228
+    address: 0x40
+    # 采样电阻与量程：50A / 75mV 标准分流器 → R = 0.075V / 50A = 0.0015Ω
+    # adc_range: 0 满量程 ±163.84mV → 对应 ±109.2A，50A 时压降 75mV（占量程 45.8%）
+    # CURRENT_LSB = 50A / 2^19 ≈ 95.37µA，SHUNT_CAL = 1875 (0x0753)
+    # 分流器功耗：50A × 75mV = 3.75W；必须用四端（开尔文）接法，信号取两个小耳
+    # 接线：IN+ 接电池侧、IN- 接负载/充电器侧 → 放电为正、充电为负
+    shunt_resistance: 0.0015 ohm
+    max_current: 50 A
+    adc_range: 0
+    adc_time: 540us
+    adc_averaging: 16
+    temperature_coefficient: 50   # 锰铜分流器典型温漂 ~50 ppm/°C，INA228 支持硬件温补
+    reset_on_boot: false          # 关键：避免 ESPHome 重启时 RST=1 清掉硬件累加寄存器
+    update_interval: 500ms
+    current:
+      name: "INA228 Current"
+      accuracy_decimals: 2
+    bus_voltage:
+      name: "INA228 Bus Voltage"
+      accuracy_decimals: 2
+    power:
+      name: "INA228 Power"
+      accuracy_decimals: 1
+    temperature:
+      name: "INA228 Temperature"
+      accuracy_decimals: 1
+    charge:
+      id: ina228_charge_ah
+      name: "Net Charge"
+      accuracy_decimals: 3
+    charge_coulombs:
+      name: "Net Charge Coulombs"
+      accuracy_decimals: 1
+    energy:
+      name: "Energy"
+      accuracy_decimals: 2
+
+  # 以满电清零为基准：当前接线 IN+ 接电池侧 → 放电为正、充电为负
+  # 故 Net Charge = 累计放出的净安时，SOC 从 100% 往下减
+  - platform: template
+    name: "Battery SOC"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      constexpr float CAPACITY_MAH = 100000.0f;  // TODO 按电池标称容量改
+      if (!id(ina228_charge_ah).has_state()) return NAN;
+      float soc = 100.0f - id(ina228_charge_ah).state * 1000.0f / CAPACITY_MAH * 100.0f;
+      return std::max(0.0f, std::min(100.0f, soc));
+
+binary_sensor:
+  - platform: template
+    name: "4G MQTT Connected"
+    lambda: |-
+      return id(cat1).is_connected();
+
+text_sensor:
+  - platform: template
+    name: "4G Module Status"
+    lambda: |-
+      return id(cat1).get_status();
+    update_interval: 5s
+
+button:
+  - platform: template
+    name: "Reset Coulomb Counter"
+    on_press:
+      - lambda: |-
+          id(ina228).reset_energy_counters();
